@@ -833,7 +833,23 @@ public:
 
             bool should_print_open_indent = false;
 
-            if (starts_with(line, ".visible .entry")) {
+            if (starts_with(line, ".func")) {
+                in_func_signature = true;
+                brace_depth = 0;
+                current_id = gen_unique_id();
+                print_show_hide_btn_begin(current_id);
+
+                std::string helper_name = line;
+                size_t func_name_end = helper_name.rfind('(');
+                if (func_name_end != std::string::npos) {
+                    size_t func_name_begin = helper_name.find_last_of(" \t", func_name_end - 1);
+                    if (func_name_begin != std::string::npos && func_name_begin + 1 < func_name_end) {
+                        helper_name = helper_name.substr(func_name_begin + 1, func_name_end - func_name_begin - 1);
+                    }
+                }
+                current_kernel = helper_name;
+                line = "<span class='keyword'>.func</span>" + line.substr(5);
+            } else if (starts_with(line, ".visible .entry")) {
                 std::vector<std::string> parts = split_string(line, " ");
                 if (parts.size() == 3) {
                     in_func_signature = true;
