@@ -1211,6 +1211,10 @@ public:
     std::optional<split_info> can_parallelize(const VarOrRVar &v, const Expr &factor) {
         const auto &var = v.name();
 
+        if (can_prove(factor <= 1)) {
+            return std::nullopt;
+        }
+
         if (is_outer(var) || is_inner(var)) {
             // For CPU, it makes sense to mark the outer loop to execute in
             // parallel. But this operation is redundant in GPU as the gpu_block
