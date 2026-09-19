@@ -1,0 +1,15 @@
+cmake --preset ubuntu-release \
+    -S . -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=/usr/bin/clang-23 \
+    -DCMAKE_CXX_COMPILER=/usr/bin/clang++-23 \
+    -DCMAKE_C_FLAGS="-march=native" \
+    -DCMAKE_CXX_FLAGS="-march=native" \
+    -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+    -DWITH_SERIALIZATION=OFF \
+    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
+    -DCMAKE_INSTALL_PREFIX="$PWD/halide-21.x" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DWITH_DOCS=OFF \
+    -DHalide_WASM_BACKEND=OFF

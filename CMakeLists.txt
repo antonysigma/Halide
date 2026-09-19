@@ -210,8 +210,8 @@ endif ()
 
 find_package(
     Halide_LLVM 21...99 REQUIRED  # Use 99 to fake a minimum-only constraint
-    COMPONENTS WebAssembly X86 ${Halide_LLVM_LLD}
-    OPTIONAL_COMPONENTS AArch64 ARM Hexagon NVPTX PowerPC RISCV
+    COMPONENTS X86 ${Halide_LLVM_LLD}
+    OPTIONAL_COMPONENTS NVPTX
 )
 
 _Halide_pkgdep(Halide_LLVM PACKAGE_VARS Halide_LLVM_SHARED_LIBS)

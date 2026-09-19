@@ -293,3 +293,7 @@ CLAUDE.local.md
 !packaging/HalideConfig.cmake
 !packaging/HalideCompilerConfig.cmake
 !packaging/HalideAutoschedulersConfig.cmake
+
+# Build artifacts
+halide-v21.x/
+!halide-v21.x/meson.build
