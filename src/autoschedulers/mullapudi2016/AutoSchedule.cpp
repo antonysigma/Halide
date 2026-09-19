@@ -35,6 +35,12 @@ struct ArchParams {
      * the cost of an arithmetic operation at last level cache. */
     float balance{};
 
+    /** True iff scalar reductions should be split with rfactor for GPU execution. */
+    bool parallelize_gpu_scalar_reductions{true};
+
+    /** Number of partial scalar reductions to expose as GPU threads. */
+    int gpu_scalar_reduction_partials{1024};
+
     /** If GPU target is detected, but machine parameters are not specified, *
      * make a realistic estimate based on consumer-grade GPUs (Nvidia GTX *
      * 1660/Turing), or low-cost scientific-grade GPUs (Nvidia K40/Tesla).
@@ -59,7 +65,13 @@ struct ArchParams {
         parser.parse("parallelism", &parallelism);
         parser.parse("last_level_cache_size", &last_level_cache_size);
         parser.parse("balance", &balance);
+        parser.parse("parallelize_gpu_scalar_reductions", &parallelize_gpu_scalar_reductions);
+        parser.parse("gpu_scalar_reduction_partials", &gpu_scalar_reduction_partials);
         parser.finish();
+
+        parallelize_gpu_scalar_reductions =
+            is_gpu_schedule && parallelize_gpu_scalar_reductions &&
+            gpu_scalar_reduction_partials > 1;
     }
 };
 
@@ -1809,6 +1821,11 @@ struct Partitioner {
         const Function &func, bool is_group_output, set<string> &rvars,
         map<string, Expr> &estimates, AutoSchedule &sched, GPUTilingDedup &gpu_tiling);
 
+    // Split associative scalar reductions into partial reductions and map the
+    // partial axis to GPU threads.
+    bool parallelize_scalar_reduction_gpu(Function func, int stage_num, Stage f_handle,
+                                          const Definition &def);
+
     // Reorder the dimensions to preserve spatial locality. This function
     // checks the stride of each access. The dimensions of the loop are reordered
     // such that the dimension with the smallest access stride is innermost.
@@ -3086,6 +3103,71 @@ std::optional<pair<VarOrRVar, VarOrRVar>> Partitioner::vectorize_stage(const Gro
     return std::nullopt;
 }
 
+bool Partitioner::parallelize_scalar_reduction_gpu(Function func, int stage_num, Stage f_handle,
+                                                   const Definition &def) {
+    if (!arch_params.parallelize_gpu_scalar_reductions || stage_num == 0) {
+        return false;
+    }
+
+    const int update_id = stage_num - 1;
+    const vector<ReductionVariable> &reduction_vars = f_handle.get_schedule().rvars();
+    if (reduction_vars.size() < 2) {
+        return false;
+    }
+
+    const auto &prover_result = prove_associativity(func.name(), def.args(), def.values());
+    if (!prover_result.associative()) {
+        return false;
+    }
+
+    Expr reduction_extent = make_one(Int(32));
+    vector<RVar> rvars;
+    rvars.reserve(reduction_vars.size());
+    for (const ReductionVariable &reduction_var : reduction_vars) {
+        if (!reduction_var.extent.defined()) {
+            return false;
+        }
+        rvars.emplace_back(reduction_var.var);
+        reduction_extent *= reduction_var.extent;
+    }
+    reduction_extent = simplify(reduction_extent);
+
+    if (can_prove(reduction_extent <= arch_params.gpu_scalar_reduction_partials)) {
+        return false;
+    }
+
+    RVar fused = rvars.front();
+    for (size_t i = 1; i < rvars.size(); ++i) {
+        f_handle.fuse(fused, rvars[i], fused);
+    }
+
+    RVar outer(unique_name("gpu_scalar_reduce_outer"));
+    RVar inner(unique_name("gpu_scalar_reduce_inner"));
+    Expr inner_extent = simplify(max(reduction_extent / arch_params.gpu_scalar_reduction_partials, 1));
+    f_handle.split(fused, outer, inner, inner_extent, TailStrategy::GuardWithIf);
+
+    Var partial(unique_name("gpu_scalar_reduce_partial"));
+    Func intermediate = f_handle.rfactor({{outer, partial}});
+
+    Func intermediate_in = intermediate.in();
+    const vector<Var> intermediate_args = intermediate.args();
+    Var compute_at_var = intermediate_args.empty() ? partial : intermediate_args.front();
+    intermediate.compute_at(intermediate_in, compute_at_var);
+
+    intermediate_in.compute_at(Func(func), Var::outermost())
+        .gpu_blocks(Var::outermost())
+        .gpu_threads(partial);
+
+    f_handle.gpu_single_thread();
+
+    debug(2) << func.name() << ".update(" << update_id
+             << ") scalar reduction parallelized with rfactor\n";
+
+    // The emitted schedule source does not yet model this transform. The applied
+    // schedule is still used by static-library/header/stmt-html emission.
+    return true;
+}
+
 // Return true if the vars/rvars in 'ordering' are in the same order as the
 // dim list.
 inline bool operator==(const vector<Dim> &dims, const vector<VarOrRVar> &ordering) {
@@ -3365,7 +3447,10 @@ void Partitioner::generate_group_cpu_schedule(
         }
     }
 
-    {
+    bool scalar_reduction_gpu_parallelized =
+        parallelize_scalar_reduction_gpu(g_out, g.output.stage_num, f_handle, def);
+
+    if (!scalar_reduction_gpu_parallelized) {
         auto vectorized_split = vectorize_stage(g, f_handle, g.output.stage_num, def, g_out, true,
                                                 rvars, stg_estimates, sched, gpu_tiling);
 
@@ -3387,58 +3472,60 @@ void Partitioner::generate_group_cpu_schedule(
     // vectorized outer loop.
     constexpr bool nested_parallelism = true;
     if constexpr (nested_parallelism) {
-        int dim_start = dims.size() - 2;
-        string seq_var;
-        for (int d = dim_start; d >= 0; d--) {
-            if (dims[d].for_type == ForType::Vectorized) {
-                break;
-            }
-
-            string var = get_base_name(dims[d].var);
-            bool is_rvar = (rvars.find(var) != rvars.end());
-            internal_assert(is_rvar == dims[d].is_rvar());
-            VarOrRVar v(var, is_rvar);
-
-            if (is_rvar && !can_parallelize_rvar(var, g_out.name(), def)) {
-                if (seq_var.empty()) {
-                    seq_var = var;
+        if (!scalar_reduction_gpu_parallelized) {
+            int dim_start = dims.size() - 2;
+            string seq_var;
+            for (int d = dim_start; d >= 0; d--) {
+                if (dims[d].for_type == ForType::Vectorized) {
+                    break;
                 }
-                continue;
-            }
 
-            if (can_prove(def_par >= arch_params.parallelism)) {
-                // Enough parallelism to saturate target machine
-                break;
-            }
+                string var = get_base_name(dims[d].var);
+                bool is_rvar = (rvars.find(var) != rvars.end());
+                internal_assert(is_rvar == dims[d].is_rvar());
+                VarOrRVar v(var, is_rvar);
 
-            const auto &iter = stg_estimates.find(var);
-            if ((iter != stg_estimates.end()) && iter->second.defined()) {
-                if (!seq_var.empty()) {
-                    VarOrRVar seq(seq_var, (rvars.find(seq_var) != rvars.end()));
+                if (is_rvar && !can_parallelize_rvar(var, g_out.name(), def)) {
+                    if (seq_var.empty()) {
+                        seq_var = var;
+                    }
+                    continue;
+                }
+
+                if (can_prove(def_par >= arch_params.parallelism)) {
+                    // Enough parallelism to saturate target machine
+                    break;
+                }
+
+                const auto &iter = stg_estimates.find(var);
+                if ((iter != stg_estimates.end()) && iter->second.defined()) {
+                    if (!seq_var.empty()) {
+                        VarOrRVar seq(seq_var, (rvars.find(seq_var) != rvars.end()));
+                        if (arch_params.is_gpu_schedule) {
+                            gpu_tiling.reorder(seq, v);
+                        } else {
+                            f_handle.reorder(seq, v);
+                            sched.push_schedule(f_handle.name(), g.output.stage_num,
+                                                "reorder(" + seq_var + ", " + var + ")",
+                                                {seq_var, var});
+                        }
+                    }
                     if (arch_params.is_gpu_schedule) {
-                        gpu_tiling.reorder(seq, v);
+                        auto parallelized_split = gpu_tiling.can_parallelize(v, iter->second);
+                        if (parallelized_split) {
+                            auto split_vars = *parallelized_split;
+                            inner_dims.emplace_back(split_vars.inner);
+                            outer_dims.emplace_back(split_vars.outer);
+                        }
                     } else {
-                        f_handle.reorder(seq, v);
+                        f_handle.parallel(v);
                         sched.push_schedule(f_handle.name(), g.output.stage_num,
-                                            "reorder(" + seq_var + ", " + var + ")",
-                                            {seq_var, var});
+                                            "parallel(" + var + ")", {var});
                     }
-                }
-                if (arch_params.is_gpu_schedule) {
-                    auto parallelized_split = gpu_tiling.can_parallelize(v, iter->second);
-                    if (parallelized_split) {
-                        auto split_vars = *parallelized_split;
-                        inner_dims.emplace_back(split_vars.inner);
-                        outer_dims.emplace_back(split_vars.outer);
-                    }
+                    def_par = simplify(def_par * iter->second);
                 } else {
-                    f_handle.parallel(v);
-                    sched.push_schedule(f_handle.name(), g.output.stage_num,
-                                        "parallel(" + var + ")", {var});
+                    break;
                 }
-                def_par = simplify(def_par * iter->second);
-            } else {
-                break;
             }
         }
     }
@@ -3447,7 +3534,7 @@ void Partitioner::generate_group_cpu_schedule(
         debug(1) << "Insufficient parallelism for " << f_handle.name() << "\n";
     }
 
-    if (arch_params.is_gpu_schedule) {
+    if (arch_params.is_gpu_schedule && !scalar_reduction_gpu_parallelized) {
         gpu_tiling.apply(sched);
     }
 
@@ -3533,10 +3620,15 @@ void Partitioner::generate_group_cpu_schedule(
             }
         }
 
-        vectorize_stage(g, mem_handle, mem.stage_num, mem_def, mem.func, false,
-                        mem_rvars, mem_estimates, sched, gpu_tiling2);
+        bool mem_scalar_reduction_gpu_parallelized =
+            parallelize_scalar_reduction_gpu(mem.func, mem.stage_num, mem_handle, mem_def);
 
-        if (arch_params.is_gpu_schedule) {
+        if (!mem_scalar_reduction_gpu_parallelized) {
+            vectorize_stage(g, mem_handle, mem.stage_num, mem_def, mem.func, false,
+                            mem_rvars, mem_estimates, sched, gpu_tiling2);
+        }
+
+        if (arch_params.is_gpu_schedule && !mem_scalar_reduction_gpu_parallelized) {
             gpu_tiling2.apply(sched);
         }
     }
